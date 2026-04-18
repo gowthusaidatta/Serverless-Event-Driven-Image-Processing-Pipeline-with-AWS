@@ -1,0 +1,303 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Description: Serverless Event-Driven Image Processing Pipeline
+
+Parameters:
+  UniqueId:
+    Type: String
+    Description: Unique identifier (for example your GitHub username)
+    AllowedPattern: '^[a-z0-9-]+$'
+  TargetWidth:
+    Type: Number
+    Default: 200
+  WatermarkText:
+    Type: String
+    Default: '(c) MyCompany'
+  ImageProcessorArtifactBucket:
+    Type: String
+    Description: S3 bucket containing ImageProcessorLambda zip
+  ImageProcessorArtifactKey:
+    Type: String
+    Description: S3 key for ImageProcessorLambda zip
+  MetadataUpdaterArtifactBucket:
+    Type: String
+    Description: S3 bucket containing MetadataUpdaterLambda zip
+  MetadataUpdaterArtifactKey:
+    Type: String
+    Description: S3 key for MetadataUpdaterLambda zip
+
+Resources:
+  InputImageBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: InputBucketInvokePermission
+    Properties:
+      BucketName:
+        Fn::Sub: input-image-bucket-${UniqueId}
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function:
+              Fn::GetAtt:
+                - ImageProcessorLambda
+                - Arn
+
+  ProcessedImageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: processed-image-bucket-${UniqueId}
+
+  InputImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: InputImageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowImageProcessorReadInputObjects
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::GetAtt:
+                  - ImageProcessorLambdaRole
+                  - Arn
+            Action:
+              - s3:GetObject
+            Resource:
+              Fn::Sub: arn:aws:s3:::input-image-bucket-${UniqueId}/*
+
+  ProcessedImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: ProcessedImageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowImageProcessorWriteProcessedObjects
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::GetAtt:
+                  - ImageProcessorLambdaRole
+                  - Arn
+            Action:
+              - s3:PutObject
+            Resource:
+              Fn::Sub: arn:aws:s3:::processed-image-bucket-${UniqueId}/*
+
+  DLQProcessedMessages:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: DLQProcessedMessages
+
+  ImageProcessedQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: ImageProcessedQueue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn:
+          Fn::GetAtt:
+            - DLQProcessedMessages
+            - Arn
+        maxReceiveCount: 5
+
+  DLQProcessorErrors:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: DLQProcessorErrors
+
+  ImageMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ImageMetadataTable
+      AttributeDefinitions:
+        - AttributeName: originalKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: originalKey
+          KeyType: HASH
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+
+  ImageProcessorLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ImageProcessorLambdaRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ImageProcessorInlinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  Fn::Sub: arn:aws:s3:::input-image-bucket-${UniqueId}/*
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  Fn::Sub: arn:aws:s3:::processed-image-bucket-${UniqueId}/*
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource:
+                  - Fn::GetAtt:
+                      - ImageProcessedQueue
+                      - Arn
+                  - Fn::GetAtt:
+                      - DLQProcessorErrors
+                      - Arn
+
+  MetadataUpdaterLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: MetadataUpdaterLambdaRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MetadataUpdaterInlinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  Fn::GetAtt:
+                    - ImageProcessedQueue
+                    - Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  Fn::GetAtt:
+                    - ImageMetadataTable
+                    - Arn
+
+  ImageProcessorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ImageProcessorLambda
+      Runtime: python3.11
+      Handler: app.handler
+      Timeout: 60
+      MemorySize: 512
+      Role:
+        Fn::GetAtt:
+          - ImageProcessorLambdaRole
+          - Arn
+      Code:
+        S3Bucket:
+          Ref: ImageProcessorArtifactBucket
+        S3Key:
+          Ref: ImageProcessorArtifactKey
+      Environment:
+        Variables:
+          TARGET_WIDTH:
+            Ref: TargetWidth
+          WATERMARK_TEXT:
+            Ref: WatermarkText
+          SQS_QUEUE_URL:
+            Ref: ImageProcessedQueue
+          DLQ_QUEUE_URL:
+            Ref: DLQProcessorErrors
+          PROCESSED_BUCKET_NAME:
+            Ref: ProcessedImageBucket
+
+  MetadataUpdaterLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: MetadataUpdaterLambda
+      Runtime: python3.11
+      Handler: app.handler
+      Timeout: 30
+      MemorySize: 256
+      Role:
+        Fn::GetAtt:
+          - MetadataUpdaterLambdaRole
+          - Arn
+      Code:
+        S3Bucket:
+          Ref: MetadataUpdaterArtifactBucket
+        S3Key:
+          Ref: MetadataUpdaterArtifactKey
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME:
+            Ref: ImageMetadataTable
+
+  InputBucketInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: ImageProcessorLambda
+      Principal: s3.amazonaws.com
+      SourceArn:
+        Fn::Sub: arn:aws:s3:::input-image-bucket-${UniqueId}
+
+  MetadataUpdaterEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      BatchSize: 10
+      Enabled: true
+      EventSourceArn:
+        Fn::GetAtt:
+          - ImageProcessedQueue
+          - Arn
+      FunctionName:
+        Ref: MetadataUpdaterLambda
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+Outputs:
+  InputBucketName:
+    Value:
+      Ref: InputImageBucket
+  ProcessedBucketName:
+    Value:
+      Ref: ProcessedImageBucket
+  ImageProcessedQueueUrl:
+    Value:
+      Ref: ImageProcessedQueue
+  DLQProcessorErrorsUrl:
+    Value:
+      Ref: DLQProcessorErrors
+  DLQProcessedMessagesUrl:
+    Value:
+      Ref: DLQProcessedMessages
+  MetadataTableName:
+    Value:
+      Ref: ImageMetadataTable

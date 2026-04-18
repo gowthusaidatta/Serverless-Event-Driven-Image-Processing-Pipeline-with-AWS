@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+
+# Build artifacts
+build/
+*.zip
+
+# LocalStack data
+localstack/volume/
+
+# Stack outputs
+infra/outputs.json
+
+# IDE
+.vscode/
